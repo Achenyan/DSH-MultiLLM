@@ -2,5 +2,20 @@
   "name": "multi-model.locale.zh",
   "label": "多模型协作",
   "title": "多模型协作模式",
-  "description": "在模型菜单中开启监控、指导、工作三段协作，并以三圈显示各自上下文容量。"
+  "description": "在模型菜单中开启监控、指导、工作三段协作，可增删专项能力模型，并以圆圈显示各自上下文容量。",
+  "specialists.title": "专项能力模型",
+  "specialists.add": "添加专项能力模型",
+  "specialists.capability": "专项能力",
+  "specialists.model": "专项能力模型",
+  "specialists.effort": "专项能力模型思考强度",
+  "specialists.color": "专项能力模型颜色",
+  "specialists.delete": "删除此模型",
+  "specialists.capabilityMax": "能力名称最多三个字",
+  "specialists.capabilityDuplicate": "能力名称重复",
+  "specialists.incomplete": "请完整配置专项模型",
+  "specialists.rgbRange": "RGB 必须为 0–255 的整数",
+  "direct.title": "点名直连",
+  "direct.description": "在消息开头使用 @能力名，直接由该专项模型执行本轮。",
+  "direct.empty": "暂无可用专项，请先完整配置且避免重名。",
+  "direct.invalid": "专项无效或能力名重复"
 }

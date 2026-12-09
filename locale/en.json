@@ -2,5 +2,20 @@
   "name": "multi-model.locale.en",
   "label": "Multi-model collaboration",
   "title": "Multi-model collaboration mode",
-  "description": "Enable monitor, guide, and worker collaboration from the model menu, with three context-capacity rings."
+  "description": "Enable monitor, guide, and worker collaboration from the model menu, with optional specialist capability models and per-model context rings.",
+  "specialists.title": "Specialist capability models",
+  "specialists.add": "Add specialist model",
+  "specialists.capability": "Capability",
+  "specialists.model": "Specialist model",
+  "specialists.effort": "Specialist reasoning effort",
+  "specialists.color": "Specialist color",
+  "specialists.delete": "Delete this model",
+  "specialists.capabilityMax": "Capability name is limited to three characters",
+  "specialists.capabilityDuplicate": "Duplicate capability name",
+  "specialists.incomplete": "Please complete this specialist configuration",
+  "specialists.rgbRange": "RGB must be integers from 0 to 255",
+  "direct.title": "Direct Call",
+  "direct.description": "Start a message with @Capability to run this turn directly with that specialist.",
+  "direct.empty": "No available specialists. Complete the configuration and avoid duplicate names.",
+  "direct.invalid": "Specialist is incomplete or its capability name is duplicated"
 }

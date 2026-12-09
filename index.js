@@ -51,12 +51,51 @@ function sanitizeRoute(value) {
   return effort === undefined ? { provider, model } : { provider, model, effort }
 }
 
+function sanitizeColor(value) {
+  const clamp = (n) => {
+    const v = Math.round(Number(n))
+    if (!Number.isFinite(v)) return 120
+    return Math.max(0, Math.min(255, v))
+  }
+  if (value === null || typeof value !== 'object') return { r: 120, g: 120, b: 120 }
+  return { r: clamp(value.r), g: clamp(value.g), b: clamp(value.b) }
+}
+
+function sanitizeSpecialist(entry, index) {
+  if (entry === null || typeof entry !== 'object') return null
+  const rawId = typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : `sp-${index}`
+  const capability = typeof entry.capability === 'string'
+    ? Array.from(entry.capability.trim()).slice(0, 3).join('')
+    : ''
+  const route = sanitizeRoute(entry.model)
+  const reasoningEffort = typeof entry.reasoningEffort === 'string' && entry.reasoningEffort.trim()
+    ? entry.reasoningEffort.trim()
+    : undefined
+  const out = { id: rawId, capability, color: sanitizeColor(entry.color) }
+  if (route) out.model = route
+  if (reasoningEffort) out.reasoningEffort = reasoningEffort
+  return out
+}
+
+function sanitizeSpecialists(value) {
+  if (!Array.isArray(value)) return []
+  const out = []
+  for (let i = 0; i < value.length && out.length < 16; i += 1) {
+    const item = sanitizeSpecialist(value[i], i)
+    if (item) out.push(item)
+  }
+  return out
+}
+
 function sanitizeSessionEntry(entry) {
   const out = { enabled: entry?.enabled === true }
   const guide = sanitizeRoute(entry?.guide)
   const monitor = sanitizeRoute(entry?.monitor)
   if (guide) out.guide = guide
   if (monitor) out.monitor = monitor
+  const projectRoot = typeof entry?.projectRoot === 'string' ? entry.projectRoot.trim() : ''
+  if (projectRoot) out.projectRoot = projectRoot
+  out.specialists = sanitizeSpecialists(entry?.specialists)
   return out
 }
 
@@ -113,6 +152,8 @@ function updateSessionConfig(sessionId, patch) {
 const activeMap = new Map() // sessionId -> 'monitor' | 'guide' | 'worker' | null
 const usageMap = new Map()   // sessionId -> { monitor?: {used,window}, guide?: {used,window} }
 const windowCache = new Map() // `${provider}/${model}` -> number | undefined
+const specialistActive = new Map() // sessionId -> { label, color, provider, model, window, original }
+const directDispatched = new Set() // 本会话本轮已在 inbox 阶段做过点名直连切换
 
 function setActive(sessionId, who) {
   activeMap.set(sessionId, who)
@@ -175,9 +216,8 @@ function extractInstruction(messages) {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
     if (m?.role !== 'user') continue
-    // 跳过插件注入的指令消息（项目准则、多模型协作等），只取真正的用户输入。
-    if (m.source?.kind === SOURCE_KIND) continue
-    if (m.source && m.source.form === 'instructions') continue
+    // 只取真正的用户输入（source.kind === 'user'），排除运行时上下文/时间快照/插件注入等。
+    if (m.source && m.source.kind !== 'user') continue
     const blocks = Array.isArray(m.content) ? m.content : []
     const joined = blocks.filter(b => b?.type === 'text').map(b => String(b.text || '')).join('\n').trim()
     if (joined) { text = joined; break }
@@ -210,16 +250,29 @@ function readProjectGuideline(sessionId) {
 function systemFor(role, guideline) {
   const base = role === 'monitor'
     ? '你是「监控模型」。判断用户交给助手的这一条指令是否需要「指导模型」介入做方案设计。判定标准：涉及多步骤实现、架构/设计决策、跨文件改动、修复缺陷、需要拆解方案时视为重要；仅闲聊、简单问答、单步查询、寒暄视为不重要。只输出一个词：IMPORTANT 或 NORMAL。'
-    : '你是「指导模型」。请基于给定的项目状态与用户指令，输出一份供「工作模型」直接执行的详细修改/执行方案（步骤、涉及文件、注意事项、验证方式）。若确实缺少必要信息，先单独输出一行 "REQUEST_FILES: 相对路径1, 相对路径2"（最多 6 个），此时不要输出方案；信息充分时直接给出方案，不要再请求文件。'
+    : '你是「指导模型」。请基于给定的项目状态与用户指令，输出一份供「工作模型」直接执行的详细修改/执行方案（步骤、涉及文件、注意事项、验证方式）。注意：给出的文件清单可能来自一个多项目工作区，或只是目录结构概览；只依据用户指令与清单判断与本项目相关的范围，不要因为出现某个目录名就把它当作本项目。另外，如果下方提供了「可用专项能力」清单，且本任务明显更适合其中某一项，请在方案最前面单独输出一行 "DELEGATE_TO: <对应 id>"（id 必须来自清单，禁止编造）；否则不要输出该行，交给默认工作模型。若无法确定项目或缺少必要信息，先单独输出一行 "REQUEST_FILES: 相对路径1, 相对路径2"（最多 6 个，相对项目根目录），此时不要输出方案；信息充分时直接给出方案，不要再请求文件。'
   if (guideline) {
     return `${base}\n\n以下是本对话的《项目准则》，你必须严格遵守：\n<project-guidelines>\n${guideline}\n</project-guidelines>`
   }
   return base
 }
 
-function buildGuidePrompt(listing, instruction, fileContents) {
+function buildGuidePrompt(scope, listing, instruction, fileContents, specialists) {
   const parts = []
-  parts.push('项目状态（当前工作目录文件清单，供参考）：')
+  const rootPath = scope && scope.root ? scope.root : '(未知)'
+  parts.push(`项目根目录：${rootPath}`)
+  if (scope && scope.workspace) {
+    parts.push('（注意：这是一个多项目工作区，下面仅为各目录/文件概览；请仅依据用户指令判断与本项目相关的目录，不要因为出现某个目录名就把它当作本项目。）')
+  }
+  if (Array.isArray(specialists) && specialists.length > 0) {
+    parts.push('')
+    parts.push('可用专项能力（仅当任务明显适合其中一项时，用方案第一行 DELEGATE_TO: <id> 指定；否则不要输出）：')
+    for (const sp of specialists) {
+      parts.push(`- id=${sp.id}｜能力=${sp.capability}｜模型=${sp.model.provider}/${sp.model.model}`)
+    }
+    parts.push('')
+  }
+  parts.push('项目状态（文件清单，供参考）：')
   parts.push(listing || '(空)')
   parts.push('')
   parts.push('用户指令：')
@@ -232,6 +285,34 @@ function buildGuidePrompt(listing, instruction, fileContents) {
     parts.push('请基于以上信息直接给出最终方案，不要再请求文件。')
   }
   return parts.join('\n')
+}
+
+/** 从指导输出里解析 DELEGATE_TO 指定的专项 id。 */
+function parseDelegation(text) {
+  const match = /DELEGATE_TO:\s*[`"']?([^\s`"']+)[`"']?/i.exec(String(text || ''))
+  return match ? match[1].trim() : ''
+}
+
+/** 去掉 DELEGATE_TO 行，保留其余方案文本。 */
+function stripDelegation(text) {
+  return String(text || '').replace(/^\s*DELEGATE_TO:[^\n]*\n?/im, '').trim()
+}
+
+/** 可参与调度的有效专项：能力非空、模型完整、能力名唯一（重名不调度）。 */
+function validSpecialists(cfg) {
+  const list = Array.isArray(cfg?.specialists) ? cfg.specialists : []
+  const seen = new Set()
+  const out = []
+  for (const sp of list) {
+    if (!sp || typeof sp.id !== 'string' || !sp.id) continue
+    const capability = typeof sp.capability === 'string' ? sp.capability.trim() : ''
+    if (!capability) continue
+    if (!sp.model || !sp.model.provider || !sp.model.model) continue
+    if (seen.has(capability)) continue
+    seen.add(capability)
+    out.push(sp)
+  }
+  return out
 }
 
 function parseRequestFiles(text) {
@@ -255,12 +336,55 @@ function resolveWorkingDir(ctx, agent) {
   return process.cwd()
 }
 
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.cache', 'out', 'target', 'coverage'])
+const PROJECT_MARKERS = ['.git', 'package.json', 'pyproject.toml', 'requirements.txt', 'go.mod', 'Cargo.toml', 'setup.py', 'pom.xml']
+const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.cache', 'out', 'target', 'coverage', '.venv', 'venv', '__pycache__'])
 
-function listWorkingFiles(ctx, agent) {
-  const root = resolveWorkingDir(ctx, agent)
+function isProjectDir(dir) {
+  try {
+    return PROJECT_MARKERS.some(name => fs.existsSync(path.join(dir, name)))
+  } catch { return false }
+}
+
+/**
+ * 解析指导模型应关注的“项目范围”：优先使用会话显式配置的 projectRoot；
+ * 否则使用会话工作目录；若该目录本身不是单一项目（多项目工作区），标记 workspace。
+ */
+function resolveGuideScope(ctx, agent, cfg) {
+  const wd = resolveWorkingDir(ctx, agent)
+  let root = wd
+  if (cfg && typeof cfg.projectRoot === 'string' && cfg.projectRoot.trim()) {
+    const p = cfg.projectRoot.trim()
+    try { if (fs.statSync(p).isDirectory()) root = p } catch { /* 非法路径则保留工作目录 */ }
+  }
+  const workspace = !isProjectDir(root)
+  return { root, workspace }
+}
+
+function listWorkingFiles(ctx, agent, scope) {
+  const active = scope && scope.root ? scope : resolveGuideScope(ctx, agent, null)
+  const root = active.root
   const lines = []
   let count = 0
+  if (active.workspace) {
+    // 多项目工作区：只给一层概览，避免某个子项目内部把清单刷满、误导指导模型。
+    let entries
+    try { entries = fs.readdirSync(root, { withFileTypes: true }) } catch { return '' }
+    entries.sort((a, b) => (a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1))
+    for (const entry of entries) {
+      if (count >= MAX_FILE_LIST) break
+      if (entry.name.startsWith('.') && entry.name !== '.env') continue
+      const full = path.join(root, entry.name)
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue
+        lines.push(`${entry.name}/${isProjectDir(full) ? '  [项目]' : ''}`)
+        count += 1
+      } else if (entry.isFile()) {
+        lines.push(entry.name)
+        count += 1
+      }
+    }
+    return lines.join('\n')
+  }
   function walk(dir, depth) {
     if (count >= MAX_FILE_LIST || depth > 3) return
     let entries
@@ -286,8 +410,9 @@ function listWorkingFiles(ctx, agent) {
   return lines.join('\n')
 }
 
-function readFilesBounded(ctx, agent, relPaths) {
-  const root = resolveWorkingDir(ctx, agent)
+function readFilesBounded(ctx, agent, relPaths, scope) {
+  const active = scope && scope.root ? scope : resolveGuideScope(ctx, agent, null)
+  const root = active.root
   const chunks = []
   let total = 0
   for (const rel of relPaths) {
@@ -352,12 +477,96 @@ async function contextWindowOf(ctx, route) {
  * 编排核心：监控 → 指导 → 工作
  * ------------------------------------------------------------------ */
 
-async function orchestrate(ctx, sessionId, cfg, instruction, agent, signal) {
+/** 取一条用户消息的纯文本。 */
+function textOfUserMessage(message) {
+  const blocks = Array.isArray(message?.content) ? message.content : []
+  return blocks.filter(b => b?.type === 'text').map(b => String(b.text || '')).join('\n').trim()
+}
+
+/** 在整批进入消息里找真正的用户输入（source.kind === 'user'），返回其文本。 */
+function genuineUserTexts(messages) {
+  const out = []
+  if (!Array.isArray(messages)) return out
+  for (const m of messages) {
+    if (m?.role !== 'user') continue
+    if (m.source && m.source.kind !== 'user') continue
+    const blocks = Array.isArray(m.content) ? m.content : []
+    const text = blocks.filter(b => b?.type === 'text').map(b => String(b.text || '')).join('\n').trim()
+    if (text) out.push(text)
+  }
+  return out
+}
+
+/** 从整批进入消息中找以 `@能力名` 开头的真实用户消息并解析直连。 */
+function findDirectCall(messages, specialists, prefix) {
+  const texts = genuineUserTexts(messages)
+  for (let i = texts.length - 1; i >= 0; i -= 1) {
+    const sp = resolveDirectCall(texts[i], specialists, prefix)
+    if (sp) return sp
+  }
+  return null
+}
+
+/** 解析消息开头的 `@能力名` 点名直连；仅匹配有效专项，要求能力名后有边界。 */
+function resolveDirectCall(text, specialists, prefix) {
+  const s = String(text || '')
+  const p = prefix || '@'
+  if (!s.startsWith(p)) return null
+  const after = s.slice(p.length)
+  let best = null
+  for (const sp of specialists) {
+    const cap = sp.capability
+    if (!cap || !after.startsWith(cap)) continue
+    const boundary = after.slice(cap.length)
+    if (boundary === '' || /^\s/.test(boundary) || /^[，,。.！!？?：:；;、]/.test(boundary)) {
+      if (!best || cap.length > best.capability.length) best = sp
+    }
+  }
+  return best
+}
+
+/** 把会话模型切到专项模型（从下一步起生效），并登记专项运行态用于上下文圈；本轮结束由 turn-stopping/idle 切回。 */
+async function activateSpecialist(ctx, agent, sessionId, sp, modelSelection) {
+  try {
+    const original = modelSelection && modelSelection.provider && modelSelection.model
+      ? {
+          provider: modelSelection.provider,
+          model: modelSelection.model,
+          ...(modelSelection.reasoningEffort ? { reasoningEffort: modelSelection.reasoningEffort } : {}),
+        }
+      : null
+    const target = {
+      provider: sp.model.provider,
+      model: sp.model.model,
+      ...(sp.reasoningEffort ? { reasoningEffort: sp.reasoningEffort } : {}),
+    }
+    if (!(agent && agent.model && typeof agent.model.select === 'function')) {
+      return { ok: false, note: `专项：${sp.capability}（未取得执行句柄，仍由默认工作模型执行）` }
+    }
+    agent.model.select(target)
+    const win = await contextWindowOf(ctx, { provider: target.provider, model: target.model })
+    specialistActive.set(sessionId, {
+      label: sp.capability,
+      color: sanitizeColor(sp.color),
+      provider: target.provider,
+      model: target.model,
+      window: win ?? null,
+      original,
+    })
+    return { ok: true, note: `专项执行：${sp.capability}（由专项能力模型执行，工作指示圈显示该专项）` }
+  } catch (error) {
+    try { ctx.logger.warn('multi-model activate specialist failed: %s', String(error)) } catch { /* ignore */ }
+    return { ok: false, note: '' }
+  }
+}
+
+async function orchestrate(ctx, sessionId, cfg, instruction, agent, signal, modelSelection) {
   const monitorRoute = cfg.monitor && cfg.monitor.provider ? cfg.monitor : null
   const guideRoute = cfg.guide && cfg.guide.provider ? cfg.guide : null
   if (!guideRoute) return null
 
   const guideline = readProjectGuideline(sessionId)
+  const specialists = validSpecialists(cfg)
 
   // 1) 监控模型判定重要性
   let important = true
@@ -382,17 +591,18 @@ async function orchestrate(ctx, sessionId, cfg, instruction, agent, signal) {
 
   // 2) 指导模型给出方案（缺信息则自读项目文件后二次分析）
   setActive(sessionId, 'guide')
-  const listing = listWorkingFiles(ctx, agent)
+  const scope = resolveGuideScope(ctx, agent, cfg)
+  const listing = listWorkingFiles(ctx, agent, scope)
   let plan = ''
   try {
-    let result = await runModel(ctx, guideRoute, systemFor('guide', guideline), buildGuidePrompt(listing, instruction), signal)
+    let result = await runModel(ctx, guideRoute, systemFor('guide', guideline), buildGuidePrompt(scope, listing, instruction, undefined, specialists), signal)
     let window = await contextWindowOf(ctx, guideRoute)
     recordUsage(sessionId, 'guide', result.usage, window)
     let text = String(result.text || '').trim()
     const requested = parseRequestFiles(text)
     if (requested.length > 0) {
-      const contents = readFilesBounded(ctx, agent, requested)
-      result = await runModel(ctx, guideRoute, systemFor('guide', guideline), buildGuidePrompt(listing, instruction, contents), signal)
+      const contents = readFilesBounded(ctx, agent, requested, scope)
+      result = await runModel(ctx, guideRoute, systemFor('guide', guideline), buildGuidePrompt(scope, listing, instruction, contents, specialists), signal)
       window = await contextWindowOf(ctx, guideRoute)
       recordUsage(sessionId, 'guide', result.usage, window)
       text = String(result.text || '').trim()
@@ -404,9 +614,22 @@ async function orchestrate(ctx, sessionId, cfg, instruction, agent, signal) {
   setActive(sessionId, 'worker')
 
   if (!plan) return null // 指导模型无有效方案：工作模型直接执行
+
+  // 3) 解析专项转交，并真正把会话模型切到专项模型（从下一步起生效）
+  const delegateId = parseDelegation(plan)
+  plan = stripDelegation(plan)
+  let chosen = null
+  if (delegateId) chosen = specialists.find(s => s.id === delegateId) || null
+  let specialistNote = ''
+  if (chosen) {
+    const activated = await activateSpecialist(ctx, agent, sessionId, chosen, modelSelection)
+    specialistNote = activated.note
+  }
+
   const header = [
     '【多模型协作 · 指导模型方案】',
     `监控判定：${verdict || '未配置监控模型（按重要指令流程处理）'}`,
+    ...(specialistNote ? [specialistNote] : []),
     '------------------------------',
     plan,
     '------------------------------',
@@ -484,6 +707,8 @@ function viewState(sessionId) {
     enabled: cfg.enabled === true,
     guide: cfg.guide || null,
     monitor: cfg.monitor || null,
+    projectRoot: cfg.projectRoot || null,
+    specialists: cfg.specialists || [],
   }
 }
 
@@ -529,13 +754,15 @@ function installHttp(ctx) {
             if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
             if ('guide' in body) patch.guide = sanitizeRoute(body.guide) || undefined
             if ('monitor' in body) patch.monitor = sanitizeRoute(body.monitor) || undefined
+            if ('projectRoot' in body) patch.projectRoot = typeof body.projectRoot === 'string' ? body.projectRoot.trim() : ''
+            if ('specialists' in body) patch.specialists = body.specialists
             if (patch.enabled === true) {
               const merged = { ...(sessionConfig(sessionId) || {}), ...patch }
               const guide = sanitizeRoute(merged.guide)
               if (!guide) { sendJson(response, 400, { ok: false, error: '开启多模型协作模式时必须选择指导模型' }); return }
             }
             const next = updateSessionConfig(sessionId, patch)
-            sendJson(response, 200, { ok: true, enabled: next.enabled === true, guide: next.guide || null, monitor: next.monitor || null })
+            sendJson(response, 200, { ok: true, enabled: next.enabled === true, guide: next.guide || null, monitor: next.monitor || null, projectRoot: next.projectRoot || null, specialists: next.specialists || [] })
           } catch (error) {
             sendJson(response, 400, { ok: false, error: String(error) })
           }
@@ -566,6 +793,11 @@ function installHttp(ctx) {
               used: usage.guide?.used ?? 0,
               window: usage.guide?.window ?? null,
             },
+            specialist: (() => {
+              const sp = specialistActive.get(sessionId)
+              if (!sp) return null
+              return { label: sp.label, color: sp.color, provider: sp.provider, model: sp.model, window: sp.window ?? null }
+            })(),
           })
         }),
       })
@@ -582,6 +814,41 @@ function installHttp(ctx) {
  * ------------------------------------------------------------------ */
 
 function installInjection(ctx) {
+  // 消息进入 inbox（早于本轮第 1 步）：若以 @能力名 点名有效专项，直接把会话模型切到该专项，
+  // 这样第 1 步就由专项模型执行；并登记本轮直连，pre-step 将跳过监控/指导。
+  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    try {
+      if (!agent || isSubagent(agent)) return
+      const sessionId = agent.session?.id
+      if (!sessionId) return
+      const cfg = sessionConfig(sessionId)
+      if (!cfg || cfg.enabled !== true) return
+      const text = textOfUserMessage(message)
+      if (!text) return
+      const sp = resolveDirectCall(text, validSpecialists(cfg), '@')
+      if (!sp) return
+      if (!(agent.model && typeof agent.model.select === 'function')) return
+      const cur = agent.model.current()
+      const original = cur && cur.provider && cur.model
+        ? { provider: cur.provider, model: cur.model, ...(cur.reasoningEffort ? { reasoningEffort: cur.reasoningEffort } : {}) }
+        : null
+      const target = { provider: sp.model.provider, model: sp.model.model, ...(sp.reasoningEffort ? { reasoningEffort: sp.reasoningEffort } : {}) }
+      const same = original && original.provider === target.provider && original.model === target.model
+      if (!same) agent.model.select(target)
+      specialistActive.set(sessionId, {
+        label: sp.capability,
+        color: sanitizeColor(sp.color),
+        provider: target.provider,
+        model: target.model,
+        window: null,
+        original,
+      })
+      directDispatched.add(sessionId)
+    } catch (error) {
+      try { ctx.logger.warn('multi-model direct dispatch (inbox) failed: %s', String(error)) } catch { /* ignore */ }
+    }
+  })
+
   ctx.on('agent/pre-step', async (payload, next) => {
     let decision
     try {
@@ -598,12 +865,19 @@ function installInjection(ctx) {
       const cfg = sessionConfig(sessionId)
       if (!cfg || cfg.enabled !== true) return decision
       if (payload.step !== 1) return decision
+      if (directDispatched.has(sessionId)) return decision // 已在 inbox 阶段点名直连，跳过监控/指导
       if (!Array.isArray(decision.messages) || decision.messages.length === 0) return decision
       const instruction = extractInstruction(decision.messages)
       if (!instruction) return decision
       const digest = digestOf(`${sessionId}|${payload.turn}|${instruction}`)
       if (batchHas(decision.messages, digest) || surfaceHas(agent, digest)) return decision
-      const result = await orchestrate(ctx, sessionId, cfg, instruction, agent, payload.signal)
+      // 点名直连：消息以 @能力名 开头且命中有效专项时，直接切到该专项模型，跳过监控/指导。
+      const directTarget = findDirectCall(decision.messages, validSpecialists(cfg), '@')
+      if (directTarget) {
+        await activateSpecialist(ctx, agent, sessionId, directTarget, payload.modelSelection)
+        return decision
+      }
+      const result = await orchestrate(ctx, sessionId, cfg, instruction, agent, payload.signal, payload.modelSelection)
       if (!result || !result.guidanceText) return decision
       const message = buildMessage(result.guidanceText, digest)
       return { ...decision, messages: [message, ...decision.messages] }
@@ -618,11 +892,45 @@ function installInjection(ctx) {
     try {
       const sessionId = agent?.session?.id
       if (!sessionId) return
-      if (status === 'idle') { activeMap.set(sessionId, null); return }
+      if (status === 'idle') {
+        activeMap.set(sessionId, null)
+        // 兜底：若本轮用过专项模型，结束时切回原工作模型。
+        const rec = specialistActive.get(sessionId)
+        if (rec) {
+          specialistActive.delete(sessionId)
+          directDispatched.delete(sessionId)
+          if (rec.original && agent.model && typeof agent.model.select === 'function') {
+            try { agent.model.select(rec.original) } catch { /* ignore */ }
+          }
+        }
+        return
+      }
       if (status === 'running') {
         const current = activeMap.get(sessionId)
         if (current !== 'monitor' && current !== 'guide') activeMap.set(sessionId, 'worker')
       }
+    } catch { /* ignore */ }
+  })
+
+  // 本轮结束：若曾切到专项模型，切回原工作模型（避免污染下一轮）
+  ctx.on('agent/turn-stopping', ({ agent }) => {
+    try {
+      const sessionId = agent?.session?.id
+      if (!sessionId) return
+      const rec = specialistActive.get(sessionId)
+      if (!rec) return
+      specialistActive.delete(sessionId)
+      directDispatched.delete(sessionId)
+      if (rec.original && agent.model && typeof agent.model.select === 'function') {
+        try { agent.model.select(rec.original) } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    try {
+      const sessionId = agent?.session?.id
+      if (sessionId) { specialistActive.delete(sessionId); directDispatched.delete(sessionId) }
     } catch { /* ignore */ }
   })
 }
