@@ -62,4 +62,4 @@ win10或以上64位系统，DSH版本大于等于 V0.2.2-rc.5
 本项目采用 GNU General Public License v3.0 or later（GPL-3.0-or-later）开源。
 完整许可证文本见 [LICENSE](LICENSE)。
 
-Copyright (c) [年份] [版权所有者]
+Copyright (c) [2026] [Achenyan]
