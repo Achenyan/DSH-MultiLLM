@@ -1,9 +1,9 @@
 {
   "name": "@local/multi-model",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "type": "module",
-  "description": "多模型协作模式：模型菜单开关 + 指导/监控模型配置 + 监控→指导→工作编排 + 三段独立上下文容量圈。",
+  "description": "多模型协作模式：模型菜单开关 + 指导/监控模型配置 + 专项能力模型（可增删、可转交执行）+ 监控→指导→工作编排 + 三段独立上下文容量圈。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
