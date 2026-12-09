@@ -38,6 +38,9 @@ window.__ModuleLoader__.load({
 .mm-fill{stroke:var(--dsw-alias-label-secondary,#9a9a9a);transition:stroke .15s}
 .mm-fill[data-active="true"]{stroke:#2f7cf6}
 .mm-meter[data-empty="true"]{opacity:.5}
+.mm-meter[data-active="true"]{color:#2f7cf6;opacity:1}
+.mm-meter[data-active="true"] .mm-track{stroke:#2f7cf6;stroke-opacity:.45}
+.mm-meter[data-active="true"] .mm-fill{stroke:#2f7cf6;filter:drop-shadow(0 0 2px rgba(47,124,246,.85))}
 `
 
     function apiBase() {
@@ -314,12 +317,20 @@ window.__ModuleLoader__.load({
 
     function occupancy(used, win) {
       if (!win || win <= 0) return { percent: 0, ok: false }
-      return { percent: Math.round((used || 0) / win * 100), ok: true }
+      return { percent: (used || 0) / win * 100, ok: true }
+    }
+
+    function formatTokens(n) {
+      if (typeof n !== 'number' || !isFinite(n)) return '—'
+      if (n < 1000) return String(Math.round(n))
+      if (n < 1000000) return (Math.round(n / 100) / 10) + 'k'
+      return (Math.round(n / 100000) / 10) + 'M'
     }
 
     function MultiModelMeters(props) {
       const { sessionId, useProjection } = props
       const [status, setStatus] = useState(null)
+      const lastActive = useRef({ key: null, at: 0 })
       const pressure = (typeof useProjection === 'function') ? useProjection('contextPressure') : undefined
 
       useEffect(() => {
@@ -331,7 +342,7 @@ window.__ModuleLoader__.load({
             .catch(() => { /* 轮询失败静默 */ })
         }
         tick()
-        const timer = setInterval(tick, 1000)
+        const timer = setInterval(tick, 800)
         return () => { cancelled = true; clearInterval(timer) }
       }, [sessionId])
 
@@ -342,23 +353,43 @@ window.__ModuleLoader__.load({
       const worker = occupancy(workerUsed, workerWin)
       const monitor = occupancy(status.monitor && status.monitor.used, status.monitor && status.monitor.window)
       const guide = occupancy(status.guide && status.guide.used, status.guide && status.guide.window)
-      const active = status.active
+      // 活跃态短促，加一点粘滞避免 0.8s 轮询错过；服务端仍以真实状态为准。
+      let active = status.active
+      if (active) {
+        lastActive.current = { key: active, at: Date.now() }
+      } else if (lastActive.current.key && Date.now() - lastActive.current.at < 1500) {
+        active = lastActive.current.key
+      }
 
-      const item = (key, label, occ, configured) => h('span', {
-        className: 'mm-meter',
-        'data-empty': (!configured || !occ.ok) ? 'true' : 'false',
-        title: `${label}：${occ.ok ? occ.percent + '%' : (configured ? '等待用量' : '未配置')}`,
-      },
-        h('span', null, label),
-        h(Ring, { percent: occ.ok ? occ.percent : 0, active: active === key, empty: !occ.ok }),
-      )
+      const item = (key, label, occ, configured, used, win) => {
+        // 百万级窗口下，短提示占用可能只有 0.0x%，四舍五入会变 0 导致看不出；
+        // 占用大于 0 时给一个可见的最小弧，悬停显示精确 token 与百分比。
+        const shownPercent = (occ.ok && occ.percent > 0) ? Math.min(100, Math.max(occ.percent, 3)) : 0
+        const isActive = active === key
+        const title = !configured
+          ? `${label}：未配置`
+          : !occ.ok
+            ? `${label}：等待用量`
+            : `${label}：${formatTokens(used)} / ${formatTokens(win)}（${occ.percent.toFixed(2)}%）`
+        return h('span', {
+          className: 'mm-meter',
+          'data-empty': (!configured || !occ.ok) ? 'true' : 'false',
+          'data-active': isActive ? 'true' : 'false',
+          title,
+        },
+          h('span', null, label),
+          h(Ring, { percent: shownPercent, active: isActive, empty: !occ.ok }),
+        )
+      }
 
       return h(React.Fragment, null,
         h('style', null, CSS),
         h('div', { className: 'mm-meters' },
-          item('monitor', '监控', monitor, status.monitor && status.monitor.configured),
-          item('worker', '工作', worker, true),
-          item('guide', '指导', guide, status.guide && status.guide.configured),
+          item('monitor', '监控', monitor, status.monitor && status.monitor.configured,
+            status.monitor && status.monitor.used, status.monitor && status.monitor.window),
+          item('worker', '工作', worker, true, workerUsed, workerWin),
+          item('guide', '指导', guide, status.guide && status.guide.configured,
+            status.guide && status.guide.used, status.guide && status.guide.window),
         ),
       )
     }
