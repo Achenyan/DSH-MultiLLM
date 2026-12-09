@@ -1,0 +1,6 @@
+{
+  "name": "multi-model.locale.zh",
+  "label": "多模型协作",
+  "title": "多模型协作模式",
+  "description": "在模型菜单中开启监控、指导、工作三段协作，并以三圈显示各自上下文容量。"
+}
