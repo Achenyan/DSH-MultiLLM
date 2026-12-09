@@ -3,11 +3,15 @@
 ## 项目简介
 
 一个能让你配置三个级别的大模型一起工作的插件
+<img width="315" height="122" alt="image" src="https://github.com/user-attachments/assets/5b3c447e-03c9-4cdc-884f-0654e0719d88" />
+
 
 ## 功能特性
 
 -节省token
+
 -防止LLM溜号
+
 -充分利用算力
 
 ## 环境要求
