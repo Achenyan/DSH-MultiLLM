@@ -1,6 +1,6 @@
 {
   "name": "@local/multi-model",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "private": true,
   "type": "module",
   "description": "多模型协作模式：模型菜单开关 + 指导/监控模型配置 + 监控→指导→工作编排 + 三段独立上下文容量圈。",
