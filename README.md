@@ -2,13 +2,11 @@
 
 ## 项目简介
 
-一个能让你配置多个种类的大模型一起工作的插件
-<img width="315" height="122" alt="image" src="https://github.com/user-attachments/assets/5b3c447e-03c9-4cdc-884f-0654e0719d88" />
-
+一个能让你配置多个种类的大模型一起工作的插件，灵感来源于Super Agent架构和Antigravity协作模式
 
 ## 功能特性
 
--节省token
+-一定程度上节省token
 
 -防止LLM溜号
 
@@ -48,7 +46,7 @@ win10或以上64位系统，DSH版本大于等于 V0.2.2-rc.5
 
 ## 贡献
 
-感谢提交issue
+欢迎提交issue
 
 ## 许可证
 
